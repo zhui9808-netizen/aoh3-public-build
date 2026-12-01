@@ -1,0 +1,57 @@
+name: Verify native ARM Android test device
+on:
+  push:
+    branches: [v89-native-android-boot-20261201]
+permissions: {}
+jobs:
+  apple:
+    runs-on: macos-15
+    timeout-minutes: 14
+    steps:
+      - name: Boot the official ARM Android SDK device
+        shell: bash
+        run: |
+          set -eu
+          export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          sdkmanager --install 'system-images;android-30;google_apis;arm64-v8a' >"$RUNNER_TEMP/install.log" 2>&1
+          echo no | avdmanager create avd --name native_arm --package 'system-images;android-30;google_apis;arm64-v8a' --device pixel_4 >/dev/null
+          "$ANDROID_HOME/emulator/emulator" -avd native_arm -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -memory 2048 -cores 2 >"$RUNNER_TEMP/boot.log" 2>&1 &
+          proc=$!
+          for i in $(seq 1 70); do
+            if ! kill -0 "$proc" 2>/dev/null; then break; fi
+            if test "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1; then
+              echo "Verified official Android ARM64 OS boot"; adb -s emulator-5554 shell getprop ro.product.cpu.abilist; adb -s emulator-5554 emu kill >/dev/null; exit 0
+            fi
+            sleep 4
+          done
+          grep -Ei 'hv_vm|hypervisor|accel|error|unsupported|fatal|kernel|vCPU' "$RUNNER_TEMP/boot.log" | tail -35 || true
+          kill "$proc" 2>/dev/null || true
+          exit 1
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 14
+    steps:
+      - name: Boot an isolated native Android container without game inputs
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          if ! sudo modprobe binder_linux devices=binder,hwbinder,vndbinder; then
+            sudo apt-get -qq update >/dev/null
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null
+            sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+          fi
+          image='redroid/redroid@sha256:d3fb6daeaed9a7c98b05d649ed925ad9c6f45f578d1fd8c386951595d53778b2'
+          docker pull "$image" >/dev/null
+          docker run --name native-os --privileged --network none --shm-size 512m --tmpfs /data:rw,exec,size=2g -d "$image" androidboot.use_memfd=true androidboot.redroid_gpu_mode=guest androidboot.redroid_width=800 androidboot.redroid_height=1280 >/dev/null
+          trap 'docker rm -f native-os >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 55); do
+            if ! docker inspect -f '{{.State.Running}}' native-os | grep -q true; then break; fi
+            if test "$(docker exec native-os /system/bin/getprop sys.boot_completed | tr -d '\r')" = 1; then
+              echo "Verified isolated native Android ARM64 OS boot"; docker exec native-os /system/bin/getprop ro.product.cpu.abilist; exit 0
+            fi
+            sleep 4
+          done
+          docker logs --tail 24 native-os || true
+          exit 1
