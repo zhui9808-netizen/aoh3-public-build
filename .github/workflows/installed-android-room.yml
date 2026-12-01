@@ -1,0 +1,76 @@
+name: Verify installed Android applications on an isolated network
+on:
+  push:
+    branches: [v89-installed-android-room-20261201-r2]
+permissions:
+  contents: read
+jobs:
+  installed:
+    if: github.repository == 'zhui9808-netizen/aoh3-public-build' && github.ref == 'refs/heads/v89-installed-android-room-20261201-r2' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Prepare hosted Android runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          umask 077
+          mkdir -p "$RUNNER_TEMP/signed-runtime/avds" "$RUNNER_TEMP/signed-runtime/evidence"
+          printf '%s\n' "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/signed-runtime/avds"
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm
+          sudo apt-get -qq update >/dev/null
+          sudo apt-get -qq install tesseract-ocr-chi-sim tesseract-ocr-eng >/dev/null
+          sdkmanager --install emulator platform-tools 'system-images;android-30;google_apis;x86_64' >"$RUNNER_TEMP/sdk-install.log" 2>&1
+          for role in phone guest owner; do
+            printf 'no\n' | avdmanager create avd --name "role_$role" --package 'system-images;android-30;google_apis;x86_64' --device pixel_4 >/dev/null
+            sed -i '/^disk.dataPartition.size=/d' "$ANDROID_AVD_HOME/role_$role.avd/config.ini"
+            printf 'disk.dataPartition.size=8G\n' >> "$ANDROID_AVD_HOME/role_$role.avd/config.ini"
+          done
+          sudo ip netns add android-room
+          sudo ip netns exec android-room ip link set lo up
+          test "$(sudo ip netns exec android-room ip -o link show | wc -l)" = 1
+      - name: Retrieve fixed private verifier and signed APKs
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/signed-runtime"
+          test -n "$GH_TOKEN"
+          test "$(gh api repos/zhui9808-netizen/codex-test --jq .private)" = true
+          gh api 'repos/zhui9808-netizen/codex-test/contents/tools/installed_room.py?ref=4832ce6a9f5b776d7d34fec3aa3aae34165d82c9' -H 'Accept: application/vnd.github.raw+json' > installed_room.py
+          printf '%s  installed_room.py\n' '56438bf078ac3333e5e7e068125c18aa079b9444d358b5b76737d1e5c1511f42' | sha256sum -c - >/dev/null
+          python3 installed_room.py fetch > fetch.log 2>&1
+      - name: Install and operate signed applications inside Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/signed-runtime"
+          cd "$base"
+          sudo ip netns exec android-room python3 "$base/installed_room.py" dns > "$base/dns.log" 2>&1 &
+          sudo ip netns exec android-room sudo -u "$(id -un)" -- env -i HOME="$HOME" USER="$(id -un)" LANG=C.UTF-8 PATH="$PATH" ANDROID_HOME="$ANDROID_HOME" ANDROID_AVD_HOME="$base/avds" QT_QPA_PLATFORM=offscreen python3 "$base/installed_room.py" play > "$base/device.log" 2>&1
+      - name: Retain the reached milestones and diagnostics privately
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/signed-runtime"
+          if test -f installed_room.py && test -s evidence/server-identity.json; then
+            printf '%s  installed_room.py\n' '56438bf078ac3333e5e7e068125c18aa079b9444d358b5b76737d1e5c1511f42' | sha256sum -c - >/dev/null
+            python3 installed_room.py save >save.log 2>&1
+          fi
+      - name: Retire the isolated Android test process group
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if sudo ip netns list | grep -q '^android-room'; then
+            sudo ip netns pids android-room | xargs -r sudo kill -TERM || true
+            sudo ip netns del android-room
+          fi
