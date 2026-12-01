@@ -1,0 +1,66 @@
+name: Check hosted Android runtime for installed APK tests
+on:
+  push:
+    branches: [v89-android-runtime-preflight-20261201]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    if: github.repository == 'zhui9808-netizen/aoh3-public-build' && github.ref == 'refs/heads/v89-android-runtime-preflight-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - name: Check accelerated Android and available SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          printf '%s\n' "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          test -c /dev/kvm
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          nproc
+          free -h
+          df -h "$RUNNER_TEMP"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          sdkmanager --list_installed > "$RUNNER_TEMP/android-installed.txt"
+          awk '/^  (system-images;|ndk;|platform-tools |emulator )/ {print $1}' "$RUNNER_TEMP/android-installed.txt"
+      - name: Boot Android with ARM64 application support and run a native hello
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/role-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          api=30
+          arch=x86_64
+          image="system-images;android-$api;google_apis;$arch"
+          sdkmanager --install "$image" >"$RUNNER_TEMP/image-install.log" 2>&1
+          printf 'no\n' | avdmanager create avd --name signed_role --package "$image" --device pixel_4
+          ndkcc=$(find "$ANDROID_HOME/ndk" -path '*/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang' | sort -V | tail -1)
+          test -n "$ndkcc" && test -x "$ndkcc"
+          cat > "$RUNNER_TEMP/hello.c" <<'C'
+          #include <stdio.h>
+          int main(void) { puts("android-arm64-ok"); return 0; }
+          C
+          "$ndkcc" -O2 -o "$RUNNER_TEMP/hello-aarch64" "$RUNNER_TEMP/hello.c"
+          adb start-server
+          export QT_QPA_PLATFORM=offscreen
+          "$ANDROID_HOME/emulator/emulator" -avd signed_role -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 2304 -cores 2 >"$RUNNER_TEMP/boot.log" 2>&1 &
+          child=$!
+          trap 'adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; kill "$child" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 150); do
+            kill -0 "$child" || { tail -30 "$RUNNER_TEMP/boot.log"; exit 1; }
+            if test "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1; then break; fi
+            sleep 2
+          done
+          test "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = 1
+          ABIS=$(adb -s emulator-5554 shell getprop ro.product.cpu.abilist | tr -d '\r')
+          echo "Android ABI list: $ABIS"
+          adb -s emulator-5554 shell getprop ro.dalvik.vm.native.bridge
+          case ",$ABIS," in *,arm64-v8a,*) ;; *) exit 2;; esac
+          adb -s emulator-5554 push "$RUNNER_TEMP/hello-aarch64" /data/local/tmp/role-hello >/dev/null
+          adb -s emulator-5554 shell chmod 700 /data/local/tmp/role-hello
+          test "$(adb -s emulator-5554 shell /data/local/tmp/role-hello | tr -d '\r')" = android-arm64-ok
+          echo 'Android boot and ARM64 native execution verified. No game APK was exercised by this runtime preflight.'
