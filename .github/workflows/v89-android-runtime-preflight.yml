@@ -24,6 +24,7 @@ jobs:
           nproc
           free -h
           df -h "$RUNNER_TEMP"
+          sdkmanager --install emulator platform-tools
           "$ANDROID_HOME/emulator/emulator" -accel-check
           sdkmanager --list_installed > "$RUNNER_TEMP/android-installed.txt"
           awk '/^  (system-images;|ndk;|platform-tools |emulator )/ {print $1}' "$RUNNER_TEMP/android-installed.txt"
