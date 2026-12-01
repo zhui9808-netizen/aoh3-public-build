@@ -1,0 +1,34 @@
+name: Check ARM Android test host availability
+on:
+  push:
+    branches: [v89-native-android-host-capacity-20261201]
+permissions:
+  contents: read
+jobs:
+  available:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 5
+    steps:
+      - name: Check whether the OS exposes ARM Android guest acceleration
+        shell: bash
+        run: |
+          set -eu
+          uname -sm
+          if test "$(uname -s)" = Linux; then
+            if test -e /dev/kvm; then ls -l /dev/kvm; else echo "No KVM device"; fi
+            if test -f "/boot/config-$(uname -r)"; then grep -E 'CONFIG_(ANDROID_BINDER_IPC|ANDROID_BINDERFS|KVM_ARM_HOST|VHOST_VSOCK)=' "/boot/config-$(uname -r)" || true; fi
+            command -v docker || true
+            command -v qemu-system-aarch64 || true
+            if test -d /sys/module/binder_linux; then echo "Android Binder loaded"; fi
+          else
+            sysctl -n kern.hv_support || true
+            sysctl -n machdep.cpu.brand_string || true
+            candidates=(/Users/runner/Library/Android/sdk/emulator/emulator /usr/local/lib/android/sdk/emulator/emulator)
+            for binary in "${candidates[@]}"; do
+              if test -x "$binary"; then "$binary" -accel-check || true; fi
+            done
+          fi
