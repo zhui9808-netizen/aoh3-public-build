@@ -1,0 +1,79 @@
+name: Verify the installed original single-player menu
+on:
+  push:
+    branches: [v89-native-start-android-7ba074bd-20261201-controller]
+permissions:
+  contents: read
+jobs:
+  installed:
+    if: github.repository == 'zhui9808-netizen/aoh3-public-build' && github.ref == 'refs/heads/v89-native-start-android-7ba074bd-20261201-controller' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - name: Prepare hosted Android runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          umask 077
+          mkdir -p "$RUNNER_TEMP/signed-runtime/avds" "$RUNNER_TEMP/signed-runtime/evidence"
+          printf '%s\n' "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/signed-runtime/avds"
+          sudo usermod -aG kvm "$(id -un)"
+          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' | sudo tee /etc/udev/rules.d/99-aoh-android-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          sudo chgrp kvm /dev/kvm
+          sudo chmod 0660 /dev/kvm
+          sudo -u "$(id -un)" test -w /dev/kvm
+          
+          
+          sdkmanager --install emulator platform-tools 'system-images;android-30;google_apis;x86_64' >"$RUNNER_TEMP/sdk-install.log" 2>&1
+          for role in phone; do
+            printf 'no\n' | avdmanager create avd --name "role_$role" --package 'system-images;android-30;google_apis;x86_64' --device pixel_4 >/dev/null
+            sed -i '/^disk.dataPartition.size=/d' "$ANDROID_AVD_HOME/role_$role.avd/config.ini"
+            printf 'disk.dataPartition.size=8G\n' >> "$ANDROID_AVD_HOME/role_$role.avd/config.ini"
+          done
+          sudo ip netns add android-room
+          sudo ip netns exec android-room ip link set lo up
+          test "$(sudo ip netns exec android-room ip -o link show | wc -l)" = 1
+      - name: Verify the signed input
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/signed-runtime"
+          test "$(gh api repos/zhui9808-netizen/codex-test --jq .private)" = true
+          gh api 'repos/zhui9808-netizen/codex-test/contents/tools/installed-native-solo-check.py?ref=5599bcd8f5fbeb41e26ca8f6b2217dc7db2d4f1b' -H 'Accept: application/vnd.github.raw+json' >device.py
+          printf '%s  device.py\n' '3af98c50f75558af744d108f19be36228dcf7d4d3c6da821fd65000c6b830bf5' | sha256sum -c - >/dev/null
+          python3 device.py fetch >fetch.log 2>&1
+      - name: Use the original single-player menu in isolated Android
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/signed-runtime"
+          cd "$base"
+          printf '%s  device.py\n' '3af98c50f75558af744d108f19be36228dcf7d4d3c6da821fd65000c6b830bf5' | sha256sum -c - >/dev/null
+          (
+            set +e
+            sudo ip netns exec android-room sudo -u "$(id -un)" -- env -i HOME="$HOME" USER="$(id -un)" LANG=C.UTF-8 PATH="$PATH" ANDROID_HOME="$ANDROID_HOME" ANDROID_AVD_HOME="$base/avds" QT_QPA_PLATFORM=offscreen python3 "$base/device.py" play >"$base/guest.log" 2>&1
+            printf '%d\n' "$?" >"$base/guest-exit"
+          ) &
+          python3 device.py relay >relay.log 2>&1
+          wait
+          test "$(cat guest-exit)" = 0
+      - name: Retire the isolated Android test process group
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if sudo ip netns list | grep -q '^android-room'; then
+            sudo ip netns pids android-room | xargs -r sudo kill -TERM || true
+            sudo ip netns del android-room
+          fi
