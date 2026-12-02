@@ -1,0 +1,79 @@
+name: Recover exact private test inputs for the AoH3 build
+on:
+  push:
+    branches: [v89-court-input-readback-c75e9181-20261202]
+permissions:
+  contents: read
+jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      AOH_CI_SOURCE: 'c75e9181712777d9ceb485a91f9d59ee4526053c'
+    steps:
+      - name: Prepare private workspace and require the configured source credential
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/aoh3-private"
+          if test -z "$GH_TOKEN"; then
+            echo 'BUILD_SOURCE_TOKEN is not configured. Add it in this repository Actions secrets, then run this workflow again.'
+            exit 1
+          fi
+          if ! python3 - <<'PY' >"$RUNNER_TEMP/aoh3-private/checkout.log" 2>&1
+          import base64, json, os, pathlib, re, subprocess
+          source = os.environ['AOH_CI_SOURCE']
+          assert re.fullmatch('[0-9a-f]{40}', source) and source != '0' * 40
+          info = json.loads(subprocess.check_output(['gh', 'api', 'repos/zhui9808-netizen/codex-test']))
+          assert info['private'] is True and info['full_name'] == 'zhui9808-netizen/codex-test'
+          token = os.environ.pop('GH_TOKEN')
+          env = dict(os.environ)
+          env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1',
+                     GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',
+                     GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + base64.b64encode(('x-access-token:' + token).encode()).decode())
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'aoh3-private/source'
+          # Fetch the pinned source with its complete ancestor history. Private
+          # evidence lives on unrelated backup branches and is not a build input.
+          # No shallow history or partial blobs: offline baseline audits stay valid.
+          subprocess.run(['git', 'init', str(root)], check=True)
+          subprocess.run(['git', '-C', str(root), 'remote', 'add', 'origin', 'https://github.com/zhui9808-netizen/codex-test.git'], check=True)
+          subprocess.run(['git', '-C', str(root), 'fetch', '--no-tags', 'origin', source], env=env, check=True, timeout=900)
+          subprocess.run(['git', '-C', str(root), 'checkout', '--detach', source], check=True)
+          assert subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD']).decode().strip() == source
+          assert subprocess.check_output(['git', '-C', str(root), 'rev-parse', '--is-shallow-repository']).decode().strip() == 'false'
+          PY
+          then
+            echo 'Private source checkout failed. No source or private log was published.'
+            exit 1
+          fi
+          echo 'Reviewed private source checkout completed.'
+      - name: Validate each retained prebuild gate and its dependencies
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/aoh3-private"
+          python3 - <<'PYCODE'
+          import base64, hashlib, json, pathlib, subprocess
+          records={'recover.py': '7c104ca1760b8b07f131bf3e2f8b0789aa2089f7310ffcb1f73430aab99f205f', 'independent-hook-report.json': 'dfc0877ae57eb6392d250e76f837cfe0d8ac4a81631db0e55b54d1d79f239573', 'hook-inputs.zip': '04a4fd53b38d672ec3cd3f3aac1e7cc0c15357bf29b30421eef37bb92382d1a9', 'recovery-input.json': 'a1aeedb25a5f358eb20d1b54f748b5be02d4074d89d986337892bab38ff00711'}
+          for name,h in records.items():
+              v=json.loads(subprocess.check_output(['gh','api','repos/zhui9808-netizen/codex-test/contents/validation/build-recovery/'+name+'?ref=337ca6d1dd1286d45216cdf42b9cb34409694f7a']))
+              b=base64.b64decode(v['content'])
+              assert hashlib.sha256(b).hexdigest()==h
+              pathlib.Path(name).write_bytes(b)
+          PYCODE
+          if ! python3 recover.py >recovery.log 2>&1; then
+            if test -s problem.json; then
+              python3 - <<'PYCODE'
+          import base64, json, os, pathlib, subprocess
+          b=pathlib.Path('problem.json').read_bytes()
+          request={'branch':'tools-v89-court-input-readback-c75e9181-20261202','message':'Record private test input recovery diagnosis','content':base64.b64encode(b).decode()}
+          subprocess.run(['gh','api','repos/zhui9808-netizen/codex-test/contents/validation/build-recovery/failure-'+os.environ['GITHUB_RUN_ID']+'.json','-X','PUT','--input','-'],input=json.dumps(request).encode(),check=True,stdout=subprocess.DEVNULL)
+          PYCODE
+            fi
+            exit 1
+          fi
