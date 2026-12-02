@@ -1,0 +1,28 @@
+name: Preserve the published V89 build receipt
+on:
+  push:
+    branches: [retain-public-v89-receipt-46816015161]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the original published receipt and verify its Actions digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/zhui9808-netizen/aoh3-public-build/actions/runs/46816015161 --jq .conclusion)" = success
+          gh api repos/zhui9808-netizen/aoh3-public-build/actions/artifacts/15585990341/zip > "$RUNNER_TEMP/receipt.zip"
+          echo "1c546af65601cf876f2ca276bd768ea3345d8529604fe96a2f53946bae17e53a  $RUNNER_TEMP/receipt.zip" | sha256sum -c
+          test "$(wc -c < "$RUNNER_TEMP/receipt.zip")" = 2978
+      - name: Retain the verified receipt in the private project evidence branch
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        run: |
+          set -euo pipefail
+          jq -n --arg body "$(base64 -w0 "$RUNNER_TEMP/receipt.zip")"             '{message:"Retain the official run 192 receipt archive",branch:"evidence-v89-c75e9181-public-receipt-r192",content:$body}' |
+            gh api --method PUT repos/zhui9808-netizen/codex-test/contents/evidence/releases/46816015161-1/official-actions-receipt.zip --input - --silent
