@@ -1,0 +1,111 @@
+name: Verify installed native ARM Android game products
+on:
+  push:
+    branches: [v89-neo9-drag-c75e9181-transition-a822a6b]
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 48
+    steps:
+      - name: Prepare the ARM Android devices on a closed network
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = aarch64
+          umask 077
+          base="$RUNNER_TEMP/signed-runtime"
+          mkdir -p "$base/evidence" "$base/sdk/build-tools/distro"
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get -qq install -y adb apksigner dnsmasq-base socat python3-pil tesseract-ocr-chi-sim tesseract-ocr-eng >/dev/null
+          ln -s "$(command -v apksigner)" "$base/sdk/build-tools/distro/apksigner"
+          echo "ANDROID_HOME=$base/sdk" >> "$GITHUB_ENV"
+          if ! sudo modprobe binder_linux devices=binder,hwbinder,vndbinder; then
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null
+            sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+          fi
+          for module in bridge veth; do
+            if ! sudo modprobe "$module"; then
+              sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null
+              sudo modprobe "$module"
+            fi
+          done
+          image=redroid/redroid@sha256:d3fb6daeaed9a7c98b05d649ed925ad9c6f45f578d1fd8c386951595d53778b2
+          docker pull "$image" >/dev/null
+          sudo ip netns add android-room
+          sudo ip -n android-room link set lo up
+          sudo ip -n android-room link add br0 type bridge
+          sudo ip -n android-room addr add 10.67.89.1/24 dev br0
+          sudo ip -n android-room link set br0 up
+          sudo ip netns exec android-room dnsmasq --interface=br0 --bind-interfaces --no-resolv --no-hosts --no-dhcp-interface=lo --dhcp-range=10.67.89.21,10.67.89.35,255.255.255.0,1h --dhcp-host=02:24:11:00:00:21,10.67.89.21 --dhcp-host=02:24:11:00:00:22,10.67.89.22 --dhcp-host=02:24:11:00:00:23,10.67.89.23 --address=/frp-way.com/10.67.89.1 --address=/#/ --dhcp-option=3,10.67.89.1 --dhcp-option=6,10.67.89.1
+          sudo ip netns exec android-room socat TCP4-LISTEN:43325,bind=10.67.89.1,reuseaddr,fork TCP4:127.0.0.1:53293 >"$base/relay.log" 2>&1 &
+          echo '127.0.0.1 localhost' > "$base/hosts"
+          echo '::1 localhost' >> "$base/hosts"
+          echo '10.67.89.1 frp-way.com' >> "$base/hosts"
+          chmod 644 "$base/hosts"
+          for id in 21 22 23; do
+            container="native-android-$id"
+            docker run --name "$container" --privileged --network none --shm-size 384m -v "$base/hosts:/system/etc/hosts:ro" -d "$image" androidboot.use_memfd=true androidboot.redroid_gpu_mode=guest androidboot.redroid_width=800 androidboot.redroid_height=1280 androidboot.redroid_dpi=170 > /dev/null
+            pid=$(docker inspect -f '{{.State.Pid}}' "$container")
+            sudo ln -s "/proc/$pid/ns/net" "/run/netns/arm-droid-$id"
+            sudo ip link add "lab$id" type veth peer name "arm$id"
+            sudo ip link set "lab$id" netns android-room
+            sudo ip link set "arm$id" netns "arm-droid-$id"
+            sudo ip -n android-room link set "lab$id" master br0
+            sudo ip -n android-room link set "lab$id" up
+            sudo ip -n "arm-droid-$id" link set "arm$id" name eth0
+            sudo ip -n "arm-droid-$id" link set eth0 address "02:24:11:00:00:$id"
+            sudo ip -n "arm-droid-$id" addr replace "10.67.89.$id/24" dev eth0
+            sudo ip -n "arm-droid-$id" link set eth0 up
+          done
+          test -z "$(sudo ip -n android-room route show default)"
+          for id in 21 22 23; do
+            boot=0
+            for i in $(seq 1 70); do
+              if test "$(docker exec "native-android-$id" /system/bin/getprop sys.boot_completed | tr -d '\r')" = 1; then boot=1; break; fi
+              sleep 3
+            done
+            test "$boot" = 1
+            sudo ip -n "arm-droid-$id" addr replace "10.67.89.$id/24" dev eth0
+          done
+      - name: Retrieve fixed private verifier and signed APKs
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/signed-runtime"
+          test -n "$GH_TOKEN"
+          test "$(gh api repos/zhui9808-netizen/codex-test --jq .private)" = true
+          gh api 'repos/zhui9808-netizen/codex-test/contents/tools/installed_room.py?ref=6c10bd11f644840389745b820260ad73f7a90315' -H 'Accept: application/vnd.github.raw+json' > installed_room.py
+          printf '%s  installed_room.py\n' 'a822a6b218aedf6ea3ce1723a3b3e5a3d79a0deed72e86fbbaa8f8cccce6ba15' | sha256sum -c - >/dev/null
+          python3 installed_room.py fetch > fetch.log 2>&1
+      - name: Operate the signed applications through their real Android interfaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/signed-runtime"
+          cd "$base"
+          sudo ip netns exec android-room sudo -u "$(id -un)" -- env -i HOME="$HOME" USER="$(id -un)" LANG=C.UTF-8 PATH="$PATH" ANDROID_HOME="$ANDROID_HOME" /usr/bin/python3 installed_room.py play >"$base/device.log" 2>&1
+      - name: Retain the reached milestones and diagnostics privately
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BUILD_SOURCE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/signed-runtime"
+          if test -f installed_room.py && test -s evidence/server-identity.json; then
+            printf '%s  installed_room.py\n' 'a822a6b218aedf6ea3ce1723a3b3e5a3d79a0deed72e86fbbaa8f8cccce6ba15' | sha256sum -c - >/dev/null
+            python3 installed_room.py save >save.log 2>&1
+          fi
+      - name: Retire the disposable native Android systems
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          for id in 21 22 23; do sudo ip netns del "arm-droid-$id" 2>/dev/null || true; docker rm -fv "native-android-$id" >/dev/null 2>&1 || true; done
+          if sudo ip netns list | grep -q '^android-room'; then sudo ip netns pids android-room | xargs -r sudo kill -TERM || true; sudo ip netns del android-room; fi
