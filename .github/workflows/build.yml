@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Build reviewed V89 pirate progression and roster replacement once' }}
 env:
   # The publication tool replaces this one sentinel with the reviewed private SHA.
-  AOH_CI_SOURCE: 'b369dc76c692a89f03c02f0a4a1c247a3623ccfe'
+  AOH_CI_SOURCE: '11defb90857add3ae6cd98b3fe99a16e5fa401c3'
   AOH_WORLD_TEST_JOBS: '4'
 jobs:
   pair:
